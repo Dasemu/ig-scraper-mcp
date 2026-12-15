@@ -24,7 +24,8 @@ See `docs/how-it-works.md` (files, endpoints, safeguards) and `docs/install.md` 
 
 ## Gotchas
 - The stealth plugin does not patch the tab Chromium opens at launch: always use `context.newPage()`.
-- Instagram's private API changes without notice; endpoints live only in `src/instagram.ts`.
+- Data comes from the web client's GraphQL queries (`src/queries.ts`, how in `docs/how-it-works.md`);
+  Instagram rotates `doc_id`s, so capture the live traffic before changing data access.
 - Do not add HTTP routes for files: remote-mcp-manager proxies only the MCP path.
 
 ## Git workflow

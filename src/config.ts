@@ -30,7 +30,9 @@ export const config = {
   igPassword: optionalEnv("IG_PASSWORD"),
 
   headless: (process.env.HEADLESS ?? "true").toLowerCase() !== "false",
-  browserProxy: optionalEnv("BROWSER_PROXY"),
+  // Falls back to the standard proxy variables: Chromium would pick those up by itself, but
+  // Playwright's own request client (used for media downloads) only uses an explicit proxy.
+  browserProxy: optionalEnv("BROWSER_PROXY") ?? optionalEnv("HTTPS_PROXY") ?? optionalEnv("https_proxy"),
   browserExecutablePath: optionalEnv("BROWSER_EXECUTABLE_PATH"),
   locale: process.env.BROWSER_LOCALE?.trim() || "es-ES",
   timezone: process.env.BROWSER_TIMEZONE?.trim() || "Europe/Madrid",

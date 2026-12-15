@@ -5,11 +5,11 @@ import { addExtra } from "playwright-extra";
 import StealthPlugin from "puppeteer-extra-plugin-stealth";
 import { config } from "./config.js";
 import { SerialQueue } from "./queue.js";
+import type { QueryDef } from "./queries.js";
 
 const IG_ORIGIN = "https://www.instagram.com";
-// Public app id of Instagram's own web client; its private web API refuses requests without it.
-const IG_WEB_APP_ID = "936619743392459";
-const IG_ASBD_ID = "129477";
+// Headers of the web client's GraphQL requests that we replay with our own queries.
+const REPLAYED_HEADERS = ["x-asbd-id", "x-bloks-version-id", "x-csrftoken", "x-fb-lsd", "x-ig-app-id"];
 
 // The stealth evasions ship without typings; load the two we configure through require.
 const require = createRequire(import.meta.url);
@@ -32,6 +32,8 @@ export class InstagramError extends Error {
   constructor(
     message: string,
     readonly status?: number,
+    // Worth one retry after reloading the page (stale session tokens).
+    readonly retryable = false,
   ) {
     super(message);
   }
@@ -60,6 +62,10 @@ class InstagramBrowser {
   private page: Page | null = null;
   private launching: Promise<BrowserContext> | null = null;
   private lastRequestAt = 0;
+  // Form fields and headers of the last GraphQL request the page made (session tokens such as
+  // fb_dtsg and lsd), and the doc_id/variables it used per query name.
+  gqlTemplate: { form: string; headers: Record<string, string> } | null = null;
+  readonly learnedQueries = new Map<string, { docId: string; variables: Record<string, unknown> }>();
   private idleTimer: NodeJS.Timeout | null = null;
   // On timeout the browser is closed: that makes the stuck operation fail fast and frees the queue.
   private readonly queue = new SerialQueue(config.maxQueuedOperations, config.operationTimeoutMs, () => this.close());
@@ -189,18 +195,58 @@ class InstagramBrowser {
       // hooks in, so it keeps the "HeadlessChrome" user agent (confirmed by testing).
       const stale = context.pages();
       this.page = await context.newPage();
+      this.page.on("request", (req) => this.learnFromRequest(req.method(), req.url(), req.postData(), req.headers()));
       await Promise.all(stale.map((p) => p.close().catch(() => undefined)));
     }
     const page = this.page;
     if (!page.url().startsWith(IG_ORIGIN)) {
       await this.pace();
+      this.gqlTemplate = null;
       await page.goto(`${IG_ORIGIN}/`, { waitUntil: "domcontentloaded" });
       await dismissCookieBanner(page);
     }
     if (!(await this.hasSession()) && config.igUsername && config.igPassword) {
       await this.login(page);
     }
+    // Our queries reuse the session tokens of the page's own GraphQL traffic.
+    const deadline = Date.now() + 20_000;
+    while (!this.gqlTemplate && Date.now() < deadline) await sleep(250);
+    if (!this.gqlTemplate) {
+      throw new InstagramError(
+        (await this.hasSession())
+          ? "Instagram's page did not load its GraphQL client (blocked or changed page)."
+          : "Instagram requires a logged-in session. Set IG_SESSION_ID (or IG_USERNAME/IG_PASSWORD).",
+      );
+    }
     return page;
+  }
+
+  /** Reloads instagram.com so the page issues fresh session tokens (fb_dtsg/lsd expire). */
+  async refreshTokens(): Promise<void> {
+    if (!this.page) return;
+    this.gqlTemplate = null;
+    await this.pace();
+    await this.page.goto(`${IG_ORIGIN}/`, { waitUntil: "domcontentloaded" });
+    const deadline = Date.now() + 20_000;
+    while (!this.gqlTemplate && Date.now() < deadline) await sleep(250);
+  }
+
+  private learnFromRequest(method: string, url: string, body: string | null, headers: Record<string, string>): void {
+    if (method !== "POST" || !body || !/^https:\/\/www\.instagram\.com\/(api\/graphql|graphql\/query)/.test(url)) return;
+    const form = new URLSearchParams(body);
+    if (!form.get("fb_dtsg")) return;
+    const replayed: Record<string, string> = {};
+    for (const key of REPLAYED_HEADERS) if (headers[key]) replayed[key] = headers[key];
+    this.gqlTemplate = { form: body, headers: replayed };
+    const name = headers["x-fb-friendly-name"] ?? form.get("fb_api_req_friendly_name");
+    const docId = form.get("doc_id");
+    if (name && docId) {
+      try {
+        this.learnedQueries.set(name, { docId, variables: JSON.parse(form.get("variables") ?? "{}") });
+      } catch {
+        // unparsable variables: keep the fallback
+      }
+    }
   }
 
   async hasSession(): Promise<boolean> {
@@ -265,12 +311,7 @@ async function dismissCookieBanner(page: Page): Promise<void> {
   }
 }
 
-export interface ApiResponse {
-  status: number;
-  body: unknown;
-}
-
-/** What a tool handler gets inside `run`: API calls bound to the live page. */
+/** What a tool handler gets inside `run`: GraphQL and downloads bound to the live page. */
 export class InstagramSession {
   constructor(
     private readonly browser: InstagramBrowser,
@@ -281,66 +322,108 @@ export class InstagramSession {
     return this.browser.hasSession();
   }
 
-  /** Calls Instagram's private web API from inside the page, with the page's own cookies. */
-  async api(pathWithQuery: string, init: { method?: "GET" | "POST"; form?: Record<string, string> } = {}): Promise<any> {
+  async cookie(name: string): Promise<string | undefined> {
+    const cookies = await this.page.context().cookies(IG_ORIGIN);
+    return cookies.find((c) => c.name === name)?.value;
+  }
+
+  /**
+   * Runs one of the web client's GraphQL queries from inside the page, with the page's cookies
+   * and session tokens. The doc_id and `__relay_internal__pv__*` flags the page itself last used
+   * for this query override the fallbacks in queries.ts. Returns `data`.
+   */
+  async graphql(query: QueryDef, variables: Record<string, unknown>): Promise<any> {
+    try {
+      return await this.graphqlOnce(query, variables);
+    } catch (err) {
+      // Expired session tokens look like generic errors: reload once and retry.
+      if (err instanceof InstagramError && err.retryable) {
+        await this.browser.refreshTokens();
+        return this.graphqlOnce(query, variables);
+      }
+      throw err;
+    }
+  }
+
+  private async graphqlOnce(query: QueryDef, variables: Record<string, unknown>): Promise<any> {
+    const template = this.browser.gqlTemplate;
+    if (!template) throw new InstagramError("No Instagram session tokens yet.", undefined, true);
+    const learned = this.browser.learnedQueries.get(query.name);
+    const providerFlags = Object.fromEntries(
+      Object.entries(learned?.variables ?? {}).filter(([key]) => key.startsWith("__relay_internal__pv__")),
+    );
+    const finalVariables = { ...query.variables, ...providerFlags, ...variables };
+
     await this.browser.pace();
     const result = await this.page.evaluate(
-      async ({ url, method, form, appId, asbdId }) => {
-        const csrf = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/)?.[1] ?? "";
-        const headers: Record<string, string> = {
-          "X-IG-App-ID": appId,
-          "X-ASBD-ID": asbdId,
-          "X-Requested-With": "XMLHttpRequest",
-          "X-CSRFToken": csrf,
-          Accept: "*/*",
-        };
-        const claim = sessionStorage.getItem("www-claim-v2");
-        if (claim) headers["X-IG-WWW-Claim"] = claim;
-        let body: string | undefined;
-        if (form) {
-          headers["Content-Type"] = "application/x-www-form-urlencoded";
-          body = new URLSearchParams(form).toString();
-        }
-        const res = await fetch(url, { method, headers, body, credentials: "include" });
+      async ({ form, headers, name, docId, variables }) => {
+        const params = new URLSearchParams(form);
+        params.set("fb_api_req_friendly_name", name);
+        params.set("fb_api_caller_class", "RelayModern");
+        params.set("server_timestamps", "true");
+        params.set("variables", variables);
+        params.set("doc_id", docId);
+        const res = await fetch("/api/graphql", {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/x-www-form-urlencoded", "x-fb-friendly-name": name },
+          body: params.toString(),
+          credentials: "include",
+        });
         return { status: res.status, text: await res.text(), finalUrl: res.url };
       },
-      { url: pathWithQuery, method: init.method ?? "GET", form: init.form, appId: IG_WEB_APP_ID, asbdId: IG_ASBD_ID },
+      { ...template, name: query.name, docId: learned?.docId ?? query.docId, variables: JSON.stringify(finalVariables) },
     );
-
-    let body: any;
-    try {
-      body = JSON.parse(result.text);
-    } catch {
-      body = undefined;
-    }
 
     if (result.status === 429) {
       throw new InstagramError("Instagram is rate limiting this account/IP (HTTP 429). Wait a while before retrying.", 429);
     }
-    if (body?.message === "checkpoint_required" || body?.message === "challenge_required") {
-      throw new InstagramError("Instagram wants a security check on this account: open it in a normal browser and confirm it.", result.status);
+    if (result.status === 401 || /accounts\/login/.test(result.finalUrl)) {
+      throw new InstagramError("Instagram requires a logged-in session. Set IG_SESSION_ID (or IG_USERNAME/IG_PASSWORD).", 401);
     }
-    if (body?.require_login || result.status === 401 || /accounts\/login/.test(result.finalUrl)) {
-      throw new InstagramError(
-        "Instagram requires a logged-in session for this. Set IG_SESSION_ID (or IG_USERNAME/IG_PASSWORD).",
-        result.status,
-      );
+    // Streamed (@defer) responses are several JSON objects, one per line; the first holds `data`.
+    const text = result.text.replace(/^for \(;;\);/, "");
+    let payload: any;
+    for (const line of text.split("\n")) {
+      if (!line.trim().startsWith("{")) continue;
+      try {
+        payload = JSON.parse(line);
+        break;
+      } catch {
+        // not JSON: keep looking
+      }
     }
-    if (result.status === 404) throw new InstagramError("Not found on Instagram (wrong username/post or no access).", 404);
-    if (result.status >= 400 || body === undefined) {
-      const detail = body?.message ?? result.text.slice(0, 200);
-      throw new InstagramError(`Instagram API error ${result.status}: ${detail}`, result.status);
+    if (!payload) {
+      throw new InstagramError(`Instagram answered ${query.name} with a non-JSON page (HTTP ${result.status}).`, result.status, true);
     }
-    if (body?.status === "fail") throw new InstagramError(`Instagram API error: ${body.message ?? "unknown"}`, result.status);
-    return body;
+    if (payload.data) return payload.data;
+    const message: string = payload.errors?.[0]?.message ?? payload.error_description ?? payload.message ?? "unknown error";
+    if (/checkpoint|challenge/i.test(message)) {
+      throw new InstagramError("Instagram wants a security check on this account: open it in a normal browser and confirm it.");
+    }
+    // What Instagram answers for a username/post that does not exist (or that the account cannot see).
+    if (/field_exception/.test(message)) {
+      throw new InstagramError("Not found on Instagram (or not visible to the logged-in account).", 404);
+    }
+    if (/rate limit|try again later|please wait/i.test(message)) throw new InstagramError(`Instagram is rate limiting: ${message}`, 429);
+    throw new InstagramError(`Instagram GraphQL error in ${query.name}: ${message}`, result.status, true);
   }
 
   /** Downloads a CDN URL with the browser's network stack (same UA, proxy and cookies). */
   async download(url: string): Promise<{ data: Buffer; contentType: string }> {
     await this.browser.pace();
+    // Playwright's request client is not covered by the stealth plugin: without these headers it
+    // announces itself as "HeadlessChrome". Send what the stealth page itself sends.
+    const { userAgent, languages } = await this.page.evaluate(() => ({
+      userAgent: navigator.userAgent,
+      languages: [...navigator.languages],
+    }));
     const res = await this.browser.requestContext.get(url, {
       timeout: 120_000,
-      headers: { Referer: `${IG_ORIGIN}/` },
+      headers: {
+        Referer: `${IG_ORIGIN}/`,
+        "User-Agent": userAgent,
+        "Accept-Language": languages.map((l, i) => (i === 0 ? l : `${l};q=${(1 - i * 0.1).toFixed(1)}`)).join(","),
+      },
     });
     try {
       if (!res.ok()) throw new InstagramError(`Media download failed: HTTP ${res.status()}`, res.status());

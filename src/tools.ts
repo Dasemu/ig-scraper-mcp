@@ -11,9 +11,12 @@ import {
   getLikers,
   getPost,
   getProfile,
+  getViewer,
+  normalizeUsername,
   listPosts,
   listReels,
   searchProfiles,
+  withMediaUrls,
   type DownloadedFile,
 } from "./instagram.js";
 
@@ -64,11 +67,7 @@ export function createMcpServer(): McpServer {
       guarded(async () => {
         const status = await instagramBrowser.run("session status", async (ig) => {
           const loggedIn = await ig.hasSession();
-          let viewer: string | null = null;
-          if (loggedIn) {
-            const body = await ig.api("/api/v1/accounts/edit/web_form_data/").catch(() => null);
-            viewer = body?.form_data?.username ?? null;
-          }
+          const viewer = loggedIn ? await getViewer(ig).catch(() => null) : null;
           return { loggedIn, viewer };
         });
         return json({ ...status, queuedOperations: instagramBrowser.queuedOperations, downloadsDir: config.downloadsDir });
@@ -118,7 +117,9 @@ export function createMcpServer(): McpServer {
     "ig_list_reels",
     {
       title: "List reels of a profile",
-      description: "Lists a profile's reels with plays, likes, comments and video URLs. Paginate with nextCursor.",
+      description:
+        "Lists a profile's reels with plays, likes, comments and cover images (the video file URL is null here: " +
+        "use ig_get_post or the download tools for it). Paginate with nextCursor.",
       inputSchema: { username, limit: z.number().int().min(1).max(100).default(12), cursor },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -227,7 +228,7 @@ export function createMcpServer(): McpServer {
             const errors: Array<{ shortcode: string; error: string }> = [];
             for (const media of page.items) {
               try {
-                files.push(...(await downloadMedia(ig, media, kind, false)).map(fileSummary));
+                files.push(...(await downloadMedia(ig, await withMediaUrls(ig, media), kind, false, normalizeUsername(username))).map(fileSummary));
               } catch (err) {
                 errors.push({ shortcode: media.shortcode, error: (err as Error).message });
               }

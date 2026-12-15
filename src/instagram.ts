@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { config } from "./config.js";
 import { InstagramError, type InstagramSession } from "./browser.js";
+import { QUERIES } from "./queries.js";
 
 const SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -60,7 +62,7 @@ function largestImage(item: any): { url: string; width: number; height: number }
 export interface MediaResource {
   index: number;
   type: "image" | "video";
-  url: string;
+  url: string | null;
   width?: number;
   height?: number;
   // For videos: the cover image.
@@ -74,6 +76,11 @@ function mediaResources(item: any): MediaResource[] {
     const video = child.video_versions?.[0];
     if (video?.url) {
       return { index, type: "video", url: video.url, width: video.width, height: video.height, coverUrl: image?.url };
+    }
+    // Grid listings (e.g. the reels tab) carry only the cover of a video: the file URL is null
+    // until the post itself is fetched (ig_get_post / downloads do that).
+    if (child.media_type === 2 || child.product_type === "clips") {
+      return { index, type: "video", url: null, coverUrl: image?.url };
     }
     return { index, type: "image", url: image?.url ?? "", width: image?.width, height: image?.height };
   });
@@ -119,51 +126,88 @@ function normalizeUserSummary(user: any) {
     username: user.username,
     fullName: user.full_name ?? null,
     isVerified: Boolean(user.is_verified),
-    isPrivate: Boolean(user.is_private),
+    isPrivate: user.is_private === undefined ? null : Boolean(user.is_private),
     profilePicUrl: user.profile_pic_url ?? null,
   };
 }
 
 export async function searchProfiles(ig: InstagramSession, query: string, limit: number) {
-  const params = new URLSearchParams({ context: "blended", query, include_reel: "false", search_surface: "web_top_search" });
-  const body = await ig.api(`/api/v1/web/search/topsearch/?${params}`);
-  const users: any[] = (body.users ?? []).map((entry: any) => entry.user ?? entry);
-  return users.slice(0, limit).map(normalizeUserSummary);
+  const data = await ig.graphql(QUERIES.searchUsers, {
+    data: {
+      context: "blended",
+      include_reel: "true",
+      query,
+      rank_token: "",
+      search_session_id: randomUUID(),
+      search_surface: "web_top_search",
+    },
+  });
+  const users: any[] = data?.xdt_api__v1__fbsearch__topsearch_connection?.users ?? [];
+  return users.slice(0, limit).map((entry) => ({
+    ...normalizeUserSummary(entry.user ?? entry),
+    // e.g. "104 mill. seguidores": Instagram's own follower hint for search results.
+    context: entry.user?.search_social_context ?? null,
+  }));
 }
 
-async function rawProfile(ig: InstagramSession, username: string): Promise<any> {
-  const body = await ig.api(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`);
-  const user = body?.data?.user;
-  if (!user) throw new InstagramError(`Profile "${username}" not found.`, 404);
-  return user;
+// username -> user id. Ids never change, so this only saves requests (bounded, oldest evicted).
+const userIdCache = new Map<string, string>();
+
+export async function resolveUserId(ig: InstagramSession, usernameInput: string): Promise<string> {
+  const username = normalizeUsername(usernameInput);
+  const cached = userIdCache.get(username);
+  if (cached) return cached;
+
+  let id: string | undefined;
+  const results = await searchProfiles(ig, username, 50);
+  id = results.find((u) => u.username?.toLowerCase() === username)?.id;
+  if (!id) {
+    // Not in the search results (rare): the first page of posts carries the owner's id.
+    const data = await ig.graphql(QUERIES.postsFirstPage, { username });
+    const node = data?.xdt_api__v1__feed__user_timeline_graphql_connection?.edges?.[0]?.node;
+    id = node?.user?.pk ?? node?.owner?.pk;
+  }
+  if (!id) throw new InstagramError(`Profile "${username}" not found.`, 404);
+  if (userIdCache.size >= 500) userIdCache.delete(userIdCache.keys().next().value!);
+  userIdCache.set(username, String(id));
+  return String(id);
 }
 
-export async function getProfile(ig: InstagramSession, usernameInput: string) {
-  const user = await rawProfile(ig, normalizeUsername(usernameInput));
+async function rawProfileById(ig: InstagramSession, id: string): Promise<any> {
+  const data = await ig.graphql(QUERIES.profileById, { id });
+  if (!data?.user) throw new InstagramError(`Profile ${id} not found.`, 404);
+  return data.user;
+}
+
+function normalizeProfile(user: any) {
   return {
-    id: String(user.id),
+    id: String(user.pk ?? user.id),
     username: user.username,
     fullName: user.full_name || null,
     biography: user.biography || null,
     externalUrl: user.external_url || null,
-    category: user.category_name || null,
+    category: user.category || null,
     isPrivate: Boolean(user.is_private),
     isVerified: Boolean(user.is_verified),
-    isBusiness: Boolean(user.is_business_account),
-    followers: user.edge_followed_by?.count ?? null,
-    following: user.edge_follow?.count ?? null,
-    postCount: user.edge_owner_to_timeline_media?.count ?? null,
-    profilePicUrl: user.profile_pic_url_hd || user.profile_pic_url || null,
-    followedByViewer: Boolean(user.followed_by_viewer),
+    isBusiness: Boolean(user.is_business),
+    followers: user.follower_count ?? null,
+    following: user.following_count ?? null,
+    postCount: user.media_count ?? null,
+    reelCount: user.total_clips_count ?? null,
+    profilePicUrl: user.hd_profile_pic_url_info?.url || user.profile_pic_url || null,
+    followedByViewer: Boolean(user.friendship_status?.following),
   };
 }
 
-export async function resolveUserId(ig: InstagramSession, usernameInput: string): Promise<string> {
-  const user = await rawProfile(ig, normalizeUsername(usernameInput));
-  if (user.is_private && !user.followed_by_viewer) {
-    throw new InstagramError(`@${user.username} is private and the logged-in account does not follow it.`, 403);
-  }
-  return String(user.id);
+export async function getProfile(ig: InstagramSession, username: string) {
+  return normalizeProfile(await rawProfileById(ig, await resolveUserId(ig, username)));
+}
+
+export async function getViewer(ig: InstagramSession) {
+  const id = await ig.cookie("ds_user_id");
+  if (!id) return null;
+  const user = await rawProfileById(ig, id);
+  return { id, username: user.username as string };
 }
 
 export interface Page<T> {
@@ -171,66 +215,93 @@ export interface Page<T> {
   nextCursor: string | null;
 }
 
-/** Posts of a profile, newest first (includes reels shared to the grid). */
-export async function listPosts(ig: InstagramSession, username: string, limit: number, cursor?: string): Promise<Page<NormalizedMedia>> {
-  const userId = await resolveUserId(ig, username);
-  const items: NormalizedMedia[] = [];
-  let maxId = cursor;
-  let more = true;
-  while (items.length < limit && more) {
-    const params = new URLSearchParams({ count: String(Math.min(33, limit - items.length)) });
-    if (maxId) params.set("max_id", maxId);
-    const body = await ig.api(`/api/v1/feed/user/${userId}/?${params}`);
-    for (const item of body.items ?? []) items.push(normalizeMedia(item));
-    more = Boolean(body.more_available && body.next_max_id);
-    maxId = body.next_max_id;
-  }
-  return { items: items.slice(0, limit), nextCursor: more ? (maxId ?? null) : null };
+interface Connection {
+  edges?: Array<{ node: any }>;
+  page_info?: { end_cursor?: string | null; has_next_page?: boolean };
 }
 
-/** Reels of a profile, from the reels tab; falls back to filtering the post feed. */
-export async function listReels(ig: InstagramSession, username: string, limit: number, cursor?: string): Promise<Page<NormalizedMedia>> {
-  const userId = await resolveUserId(ig, username);
+/**
+ * Walks a GraphQL connection: `fetchPage(cursor)` returns one page; stops at `limit` items or
+ * when there are no more pages.
+ */
+async function collect(
+  limit: number,
+  cursor: string | undefined,
+  fetchPage: (cursor: string | undefined) => Promise<Connection | undefined>,
+  toItem: (node: any) => NormalizedMedia | null,
+): Promise<Page<NormalizedMedia>> {
   const items: NormalizedMedia[] = [];
-  let maxId = cursor;
+  let next = cursor;
   let more = true;
-  try {
-    while (items.length < limit && more) {
-      const form: Record<string, string> = {
-        target_user_id: userId,
-        page_size: String(Math.min(12, limit - items.length)),
-        include_feed_video: "true",
-      };
-      if (maxId) form.max_id = maxId;
-      const body = await ig.api("/api/v1/clips/user/", { method: "POST", form });
-      for (const entry of body.items ?? []) items.push(normalizeMedia(entry.media ?? entry));
-      more = Boolean(body.paging_info?.more_available && body.paging_info?.max_id);
-      maxId = body.paging_info?.max_id;
+  while (items.length < limit && more) {
+    const conn = await fetchPage(next);
+    for (const edge of conn?.edges ?? []) {
+      const item = toItem(edge.node);
+      if (item) items.push(item);
     }
-    return { items: items.slice(0, limit), nextCursor: more ? (maxId ?? null) : null };
-  } catch (err) {
-    if (err instanceof InstagramError && (err.status === 429 || err.status === 403)) throw err;
-    if (items.length > 0) return { items, nextCursor: more ? (maxId ?? null) : null };
-    console.error(`[instagram] reels endpoint failed (${(err as Error).message}), filtering the post feed instead`);
+    next = conn?.page_info?.end_cursor ?? undefined;
+    more = Boolean(conn?.page_info?.has_next_page && next);
   }
+  // Items beyond `limit` are dropped, so the cursor only continues at the next page boundary.
+  return { items: items.slice(0, limit), nextCursor: more ? (next ?? null) : null };
+}
 
-  // Fallback: walk the post feed (bounded to 10 pages) and keep the reels.
-  const reels: NormalizedMedia[] = [];
-  let feedCursor = cursor;
-  for (let pageNo = 0; pageNo < 10 && reels.length < limit; pageNo += 1) {
-    const page = await listPosts(ig, username, 33, feedCursor);
-    reels.push(...page.items.filter((m) => m.kind === "reel"));
-    feedCursor = page.nextCursor ?? undefined;
-    if (!feedCursor) break;
+async function assertVisible(ig: InstagramSession, userId: string, empty: boolean): Promise<void> {
+  if (!empty) return;
+  const profile = normalizeProfile(await rawProfileById(ig, userId));
+  if (profile.isPrivate && !profile.followedByViewer) {
+    throw new InstagramError(`@${profile.username} is private and the logged-in account does not follow it.`, 403);
   }
-  return { items: reels.slice(0, limit), nextCursor: feedCursor ?? null };
+}
+
+/** Posts of a profile, newest first (includes reels shared to the grid). */
+export async function listPosts(ig: InstagramSession, usernameInput: string, limit: number, cursor?: string): Promise<Page<NormalizedMedia>> {
+  const username = normalizeUsername(usernameInput);
+  const page = await collect(
+    limit,
+    cursor,
+    async (after) => {
+      const data = after
+        ? await ig.graphql(QUERIES.postsNextPage, { after, username })
+        : await ig.graphql(QUERIES.postsFirstPage, { username });
+      return data?.xdt_api__v1__feed__user_timeline_graphql_connection;
+    },
+    (node) => normalizeMedia(node),
+  );
+  if (page.items.length === 0 && !cursor) await assertVisible(ig, await resolveUserId(ig, username), true);
+  return page;
+}
+
+/** Reels of a profile (its reels tab), newest first. */
+export async function listReels(ig: InstagramSession, usernameInput: string, limit: number, cursor?: string): Promise<Page<NormalizedMedia>> {
+  const username = normalizeUsername(usernameInput);
+  const userId = await resolveUserId(ig, username);
+  const data = { include_feed_video: true, page_size: 12, target_user_id: userId };
+  const page = await collect(
+    limit,
+    cursor,
+    async (after) => {
+      const result = after
+        ? await ig.graphql(QUERIES.reelsNextPage, { after, data, id: userId })
+        : await ig.graphql(QUERIES.reelsFirstPage, { data, user_id: userId });
+      return result?.fetch__XDTUserDict?.clips_connection;
+    },
+    (node) => {
+      const media = node?.media ?? node;
+      if (!media?.pk) return null;
+      // The reels tab omits the owner on each item.
+      return normalizeMedia({ ...media, user: media.user ?? { username } });
+    },
+  );
+  if (page.items.length === 0 && !cursor) await assertVisible(ig, userId, true);
+  return page;
 }
 
 async function rawMedia(ig: InstagramSession, postRef: string): Promise<any> {
-  const pk = parsePostRef(postRef);
-  const body = await ig.api(`/api/v1/media/${pk}/info/`);
-  const item = body.items?.[0];
-  if (!item) throw new InstagramError("Post not found.", 404);
+  const shortcode = pkToShortcode(parsePostRef(postRef));
+  const data = await ig.graphql(QUERIES.post, { shortcode });
+  const item = data?.xdt_api__v1__media__shortcode__web_info?.items?.[0];
+  if (!item) throw new InstagramError("Post not found (or not visible to the logged-in account).", 404);
   return item;
 }
 
@@ -238,18 +309,24 @@ export async function getPost(ig: InstagramSession, postRef: string): Promise<No
   return normalizeMedia(await rawMedia(ig, postRef));
 }
 
+/** A listed item with every media URL: fetches the post when the listing lacked video files. */
+export async function withMediaUrls(ig: InstagramSession, media: NormalizedMedia): Promise<NormalizedMedia> {
+  if (media.media.every((m) => m.url)) return media;
+  return getPost(ig, media.shortcode);
+}
+
 export async function getComments(ig: InstagramSession, postRef: string, limit: number, cursor?: string) {
-  const pk = parsePostRef(postRef);
+  const mediaId = parsePostRef(postRef);
   const comments: any[] = [];
-  let minId = cursor;
+  let next = cursor;
   let more = true;
-  let total: number | null = null;
   while (comments.length < limit && more) {
-    const params = new URLSearchParams({ can_support_threading: "true", permalink_enabled: "false" });
-    if (minId) params.set("min_id", minId);
-    const body = await ig.api(`/api/v1/media/${pk}/comments/?${params}`);
-    total = body.comment_count ?? total;
-    for (const c of body.comments ?? []) {
+    const data = next
+      ? await ig.graphql(QUERIES.commentsNextPage, { after: next, media_id: mediaId })
+      : await ig.graphql(QUERIES.commentsFirstPage, { media_id: mediaId });
+    const conn = data?.comments_media?.comments_connection;
+    if (!conn) throw new InstagramError("Post not found or its comments are not available.", 404);
+    for (const { node: c } of conn.edges ?? []) {
       comments.push({
         id: String(c.pk),
         username: c.user?.username ?? null,
@@ -257,23 +334,24 @@ export async function getComments(ig: InstagramSession, postRef: string, limit: 
         createdAt: isoDate(c.created_at),
         likeCount: c.comment_like_count ?? 0,
         replyCount: c.child_comment_count ?? 0,
+        isPinned: Boolean(c.is_pinned),
       });
     }
-    const next = body.next_min_id ?? body.next_max_id;
-    more = Boolean(next) && (body.has_more_headload_comments || body.has_more_comments || Boolean(body.next_min_id));
-    minId = next;
+    next = conn.page_info?.end_cursor ?? undefined;
+    more = Boolean(conn.page_info?.has_next_page && next);
   }
-  return { totalComments: total, items: comments.slice(0, limit), nextCursor: more ? (minId ?? null) : null };
+  return { items: comments.slice(0, limit), nextCursor: more ? (next ?? null) : null };
 }
 
 export async function getLikers(ig: InstagramSession, postRef: string, limit: number) {
-  const item = await rawMedia(ig, postRef);
-  const body = await ig.api(`/api/v1/media/${item.pk}/likers/`);
-  const users: any[] = body.users ?? [];
+  const data = await ig.graphql(QUERIES.likers, { media_id: parsePostRef(postRef) });
+  const media = data?.fetch__XDTMediaDict;
+  if (!media) throw new InstagramError("Post not found.", 404);
+  const users: any[] = (media.likers_connection?.edges ?? []).map((e: any) => e.node);
   return {
-    likeCount: item.like_count ?? null,
-    likesHidden: Boolean(item.like_and_view_counts_disabled),
-    // Instagram only returns a sample of likers (usually the most recent ~100-1000).
+    likeCount: media.like_count ?? null,
+    likesHidden: Boolean(media.like_and_view_counts_disabled),
+    // Instagram only returns a sample of likers (around the latest 100).
     returnedLikers: Math.min(users.length, limit),
     likers: users.slice(0, limit).map(normalizeUserSummary),
   };
@@ -313,18 +391,19 @@ export async function downloadMedia(
   media: NormalizedMedia,
   kind: DownloadKind,
   keepData: boolean,
+  // Defaults to the post's owner; bulk downloads pass the profile asked for, so collab posts
+  // (owned by the other account) land in the same folder as the rest.
+  folder = media.owner ?? "unknown",
 ): Promise<DownloadedFile[]> {
-  const owner = safeName(media.owner ?? "unknown");
-  const dir = path.join(config.downloadsDir, owner);
+  const dir = path.join(config.downloadsDir, safeName(folder));
   fs.mkdirSync(dir, { recursive: true });
 
   const jobs: Array<{ type: DownloadedFile["type"]; index: number; url: string }> = [];
   for (const res of media.media) {
-    if (!res.url) continue;
     if (res.type === "video") {
-      if (kind !== "images") jobs.push({ type: "video", index: res.index, url: res.url });
+      if (kind !== "images" && res.url) jobs.push({ type: "video", index: res.index, url: res.url });
       if (kind !== "videos" && res.coverUrl) jobs.push({ type: "cover", index: res.index, url: res.coverUrl });
-    } else if (kind !== "videos") {
+    } else if (kind !== "videos" && res.url) {
       jobs.push({ type: "image", index: res.index, url: res.url });
     }
   }

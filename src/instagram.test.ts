@@ -47,5 +47,8 @@ test("normalizeMedia handles carousels and reels", () => {
     ],
   );
   assert.equal(mediaKind({ media_type: 2, product_type: "clips" }), "reel");
+  // Grid listings (reels tab) carry only the cover of a video.
+  const gridReel = normalizeMedia({ pk: "2", code: "y", media_type: 2, product_type: "clips", image_versions2: { candidates: [{ url: "c", width: 1 }] } });
+  assert.deepEqual(gridReel.media, [{ index: 0, type: "video", url: null, coverUrl: "c" }]);
   assert.equal(normalizeMedia({ pk: "1", code: "x", media_type: 2, product_type: "clips" }).url, "https://www.instagram.com/reel/x/");
 });
