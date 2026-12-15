@@ -1,6 +1,6 @@
 {
   "name": "ig-scraper-mcp",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "MCP server (Streamable HTTP) to scrape Instagram with a stealth Playwright browser",
   "main": "dist/index.js",
   "scripts": {
