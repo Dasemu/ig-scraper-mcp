@@ -1,0 +1,12 @@
+# remote-mcp-manager builds this repo with Nixpacks (Node provider; Node version from .nvmrc).
+# Chromium and its system libraries are installed at build time, inside the app directory so
+# they end up in the final image.
+
+[variables]
+PLAYWRIGHT_BROWSERS_PATH = "/app/.ms-playwright"
+
+[phases.build]
+cmds = ["npm run build", "npx playwright install --with-deps chromium"]
+
+[start]
+cmd = "node dist/index.js"
