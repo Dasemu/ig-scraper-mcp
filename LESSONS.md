@@ -31,3 +31,9 @@ any data access, capture what instagram.com does today instead of relying on rem
 `context.request` (used for media downloads) sent `User-Agent: ...HeadlessChrome...` and ignored
 the proxy Chromium took from the environment. Copy the page's `navigator.userAgent`/languages
 into its headers and give Playwright the proxy explicitly.
+
+## Chromium writes cookies to disk lazily
+
+A session set at runtime was lost when the server was restarted right away: the new Chromium
+started before the old one had written its cookie store. `ig_set_session` closes the browser
+after a change (closing flushes the cookies); verified with a `kill -9` right after the change.

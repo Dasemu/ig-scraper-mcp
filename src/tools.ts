@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { config } from "./config.js";
-import { instagramBrowser } from "./browser.js";
+import { instagramBrowser, normalizeSessionId } from "./browser.js";
 import {
   downloadMedia,
   downloadPost,
@@ -65,12 +65,65 @@ export function createMcpServer(): McpServer {
     },
     () =>
       guarded(async () => {
-        const status = await instagramBrowser.run("session status", async (ig) => {
-          const loggedIn = await ig.hasSession();
-          const viewer = loggedIn ? await getViewer(ig).catch(() => null) : null;
-          return { loggedIn, viewer };
-        });
+        // Without a session the page cannot even load: report that as a status, not an error.
+        const status = await instagramBrowser
+          .run("session status", async (ig) => {
+            const viewer = (await ig.hasSession()) ? await getViewer(ig).catch(() => null) : null;
+            return { loggedIn: Boolean(viewer), viewer };
+          })
+          .catch((err: Error) => ({ loggedIn: false, viewer: null, problem: err.message }));
         return json({ ...status, queuedOperations: instagramBrowser.queuedOperations, downloadsDir: config.downloadsDir });
+      }),
+  );
+
+  server.registerTool(
+    "ig_set_session",
+    {
+      title: "Change the Instagram session",
+      description:
+        'Switches the scraper to another Instagram session: pass the value of the "sessionid" cookie of a ' +
+        "logged-in browser. It is checked against Instagram; if it is not accepted, the previous session is " +
+        "restored. The new session is kept across restarts until IG_SESSION_ID is changed.",
+      inputSchema: {
+        session_id: z
+          .string()
+          .min(10)
+          .describe('Value of the "sessionid" cookie (with or without "sessionid=", URL-encoded or not)'),
+      },
+      annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    ({ session_id }) =>
+      guarded(async () => {
+        const sessionId = normalizeSessionId(session_id);
+        const viewerOf = () =>
+          instagramBrowser.run("session status", async (ig) => ((await ig.hasSession()) ? getViewer(ig).catch(() => null) : null));
+
+        let previous: string | undefined;
+        let viewer = null;
+        try {
+          ({ previous } = await instagramBrowser.setSession(sessionId));
+          viewer = await viewerOf();
+        } catch (err) {
+          console.error(`[session] new session failed: ${(err as Error).message}`);
+        }
+        if (viewer) {
+          await instagramBrowser.flush();
+          console.error(`[session] switched to @${viewer.username}`);
+          return json({ changed: true, viewer });
+        }
+
+        let restored = null;
+        if (previous && previous !== sessionId) {
+          await instagramBrowser.setSession(previous).catch(() => undefined);
+          restored = await viewerOf().catch(() => null);
+          await instagramBrowser.flush().catch(() => undefined);
+        }
+        return failure(
+          new Error(
+            "Instagram did not accept that session (expired, logged out or mistyped). " +
+              (restored ? `Kept the previous session (@${restored.username}).` : "There is no working session now."),
+          ),
+        );
       }),
   );
 

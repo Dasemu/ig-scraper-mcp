@@ -14,6 +14,19 @@ time. It fails if Instagram asks for 2FA or a security check; use `IG_SESSION_ID
 Once logged in, the cookies are kept in the browser profile under `DATA_DIR`, so they survive
 restarts as long as `DATA_DIR` is on a persistent volume.
 
+## Changing the session later
+
+Call the `ig_set_session` tool with the new `sessionid` value (pasted as is, with or without
+`sessionid=`). The server checks it against Instagram and answers with the account it belongs to;
+if Instagram rejects it, the previous session is kept. No redeploy is needed.
+
+A session set this way stays until you change it again: `IG_SESSION_ID` is only applied when its
+value changes (the server keeps a SHA-256 of the last value it applied in
+`DATA_DIR/applied-session-env.sha256`, never the value itself). To force the variable's session
+again, change it in the panel and redeploy.
+
+Anyone with the installation's bearer token can switch the session, as with every other tool.
+
 ## 2. Install
 
 In the panel, install from this repository's URL. When asked for the settings:

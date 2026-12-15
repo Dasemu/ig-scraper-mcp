@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { createRequire } from "node:module";
 import { chromium as vanillaChromium, type BrowserContext, type Page } from "playwright";
 import { addExtra } from "playwright-extra";
@@ -165,22 +167,16 @@ class InstagramBrowser {
       }
     });
 
+    // IG_SESSION_ID is applied only when its value changed since it was last applied, so a
+    // session set later with `ig_set_session` (kept in the profile) survives browser relaunches
+    // and restarts until the operator deliberately changes the variable. Only a hash is stored.
     if (config.igSessionId) {
-      const cookies = await context.cookies(IG_ORIGIN);
-      const current = cookies.find((c) => c.name === "sessionid")?.value;
-      if (current !== config.igSessionId) {
-        await context.addCookies([
-          {
-            name: "sessionid",
-            value: config.igSessionId,
-            domain: ".instagram.com",
-            path: "/",
-            httpOnly: true,
-            secure: true,
-            sameSite: "Lax",
-            expires: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
-          },
-        ]);
+      const marker = path.join(config.dataDir, "applied-session-env.sha256");
+      const hash = createHash("sha256").update(config.igSessionId).digest("hex");
+      const applied = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim() : "";
+      if (applied !== hash) {
+        await replaceSessionCookie(context, config.igSessionId);
+        fs.writeFileSync(marker, `${hash}\n`, { mode: 0o600 });
       }
     }
 
@@ -219,6 +215,35 @@ class InstagramBrowser {
       );
     }
     return page;
+  }
+
+  /**
+   * Switches the browser to another Instagram account/session: replaces the cookies, reloads
+   * instagram.com to get that session's tokens. Runs in the queue like any other operation.
+   */
+  setSession(sessionId: string): Promise<{ previous: string | undefined }> {
+    return this.queue.push("set session", async () => {
+      this.clearIdleTimer();
+      try {
+        // getContext, not getPage: getPage would try a password login on the old state first.
+        const context = await this.getContext();
+        const previous = (await context.cookies(IG_ORIGIN)).find((c) => c.name === "sessionid")?.value;
+        await replaceSessionCookie(context, sessionId);
+        if (!this.page || this.page.isClosed()) await this.getPage();
+        else await this.refreshTokens();
+        return { previous };
+      } finally {
+        this.armIdleTimer();
+      }
+    });
+  }
+
+  /**
+   * Closes the browser inside the queue. Chromium writes cookies to disk lazily; closing flushes
+   * them, so a session just set survives an abrupt restart. The next call relaunches it.
+   */
+  flush(): Promise<void> {
+    return this.queue.push("flush", () => this.close());
   }
 
   /** Reloads instagram.com so the page issues fresh session tokens (fb_dtsg/lsd expire). */
@@ -296,6 +321,39 @@ class InstagramBrowser {
     }
     throw new InstagramError("Login did not complete within 30 s (wrong credentials or a blocked login).");
   }
+}
+
+/**
+ * Accepts the value of the `sessionid` cookie as copied from a browser, with or without the
+ * `sessionid=` prefix and trailing `;`, URL-encoded (as browsers store it) or not.
+ */
+export function normalizeSessionId(input: string): string {
+  let value = input.trim().replace(/;+$/, "").trim();
+  value = value.replace(/^sessionid\s*=\s*/i, "");
+  if (value.includes(":")) value = encodeURIComponent(value);
+  if (!/^\d+%3A[A-Za-z0-9_-]+%3A\d+%3A[A-Za-z0-9_-]+$/.test(value)) {
+    throw new InstagramError(
+      'That does not look like an Instagram "sessionid" cookie (expected something like 123456%3AAbC...%3A9%3AAY...).',
+    );
+  }
+  return value;
+}
+
+/** Drops every Instagram cookie of the old session and installs the new `sessionid`. */
+async function replaceSessionCookie(context: BrowserContext, sessionId: string): Promise<void> {
+  await context.clearCookies({ domain: /(^|\.)instagram\.com$/ });
+  await context.addCookies([
+    {
+      name: "sessionid",
+      value: sessionId,
+      domain: ".instagram.com",
+      path: "/",
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+      expires: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
+    },
+  ]);
 }
 
 async function dismissCookieBanner(page: Page): Promise<void> {
