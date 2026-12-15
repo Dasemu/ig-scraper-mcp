@@ -36,7 +36,7 @@ fix/*  ─┴─► development ──(release PR)──► main
                             hotfix/* ───► main
 ```
 
-- `main` holds released code; `development` is the integration branch and the default branch.
+- `main` holds released code and is the default branch; `development` is the integration branch.
   Both are protected: no deletion, no force push, no direct commits. Changes land only through
   PRs with green CI.
 - New work: branch from `development` as `feat/<topic>` or `fix/<topic>` and open the PR against
