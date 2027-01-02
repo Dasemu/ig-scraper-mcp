@@ -11,6 +11,10 @@ cookie. That goes in `IG_SESSION_ID`.
 Alternative: `IG_USERNAME` + `IG_PASSWORD`. The server types them into the login form the first
 time. It fails if Instagram asks for 2FA or a security check; use `IG_SESSION_ID` then.
 
+With both set, the server also logs in again by itself when Instagram closes the session. It tries the
+password at most once every 30 minutes (restarting the server resets the wait), so a wrong password or
+a pending security check is not retried on every tool call.
+
 Once logged in, the cookies are kept in the browser profile under `DATA_DIR`, so they survive
 restarts as long as `DATA_DIR` is on a persistent volume.
 

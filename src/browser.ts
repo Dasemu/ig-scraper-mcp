@@ -55,6 +55,14 @@ function parseProxy(raw: string): { server: string; username?: string; password?
   };
 }
 
+// Every tool call without a session would type the password again, which gets accounts locked.
+export const LOGIN_COOLDOWN_MS = 30 * 60_000;
+
+/** Minutes left before another password login is allowed (0 = allowed now). */
+export function loginWaitMinutes(lastAttemptAt: number, now = Date.now()): number {
+  return Math.max(0, Math.ceil((lastAttemptAt + LOGIN_COOLDOWN_MS - now) / 60_000));
+}
+
 /**
  * Owns the single stealth Chromium instance. Every Instagram call goes through `run`, which
  * serializes them (one page, one session), paces them, bounds the queue and times them out.
@@ -64,6 +72,7 @@ class InstagramBrowser {
   private page: Page | null = null;
   private launching: Promise<BrowserContext> | null = null;
   private lastRequestAt = 0;
+  private lastLoginAt = 0;
   // Form fields and headers of the last GraphQL request the page made (session tokens such as
   // fb_dtsg and lsd), and the doc_id/variables it used per query name.
   gqlTemplate: { form: string; headers: Record<string, string> } | null = null;
@@ -286,6 +295,14 @@ class InstagramBrowser {
   }
 
   private async login(page: Page): Promise<void> {
+    const wait = loginWaitMinutes(this.lastLoginAt);
+    if (wait > 0) {
+      throw new InstagramError(
+        `No Instagram session. The last password login was less than 30 minutes ago: next try in ${wait} min, ` +
+          "or pass a session with ig_set_session.",
+      );
+    }
+    this.lastLoginAt = Date.now();
     console.error("[browser] no Instagram session, logging in with IG_USERNAME/IG_PASSWORD");
     await this.pace();
     await page.goto(`${IG_ORIGIN}/accounts/login/`, { waitUntil: "domcontentloaded" });
