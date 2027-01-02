@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { LOGIN_COOLDOWN_MS, loginWaitMinutes, normalizeSessionId } from "./browser.js";
+import { LOGIN_COOLDOWN_MS, loginWaitMinutes, normalizeSessionId, redact } from "./browser.js";
 
 const ENCODED = "123456789%3AAbCdEf123_-%3A9%3AAYxyz_-123";
 
@@ -22,4 +22,11 @@ test("loginWaitMinutes allows one password login per cooldown", () => {
   assert.equal(loginWaitMinutes(now, now), 30);
   assert.equal(loginWaitMinutes(now - LOGIN_COOLDOWN_MS + 1, now), 1);
   assert.equal(loginWaitMinutes(now - LOGIN_COOLDOWN_MS, now), 0);
+});
+
+test("redact hides every secret and flattens the text", () => {
+  assert.equal(
+    redact("Hi A@b.es\n\n wrong  pa$$.word for a@b.es", ["a@b.es", "pa$$.word", undefined]),
+    "Hi [redacted] wrong [redacted] for [redacted]",
+  );
 });
