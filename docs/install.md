@@ -15,6 +15,9 @@ With both set, the server also logs in again by itself when Instagram closes the
 password at most once every 30 minutes (restarting the server resets the wait), so a wrong password or
 a pending security check is not retried on every tool call.
 
+When a login fails, the error and the log say what Instagram was showing, and a screenshot with the form
+blanked is left in `DATA_DIR/login-failure.png`. Neither includes the credentials or cookies.
+
 Once logged in, the cookies are kept in the browser profile under `DATA_DIR`, so they survive
 restarts as long as `DATA_DIR` is on a persistent volume.
 

@@ -63,6 +63,35 @@ export function loginWaitMinutes(lastAttemptAt: number, now = Date.now()): numbe
   return Math.max(0, Math.ceil((lastAttemptAt + LOGIN_COOLDOWN_MS - now) / 60_000));
 }
 
+/** One line of page text without the given secrets, safe to log and return. */
+export function redact(text: string, secrets: Array<string | undefined>): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(escaped, "gi"), "[redacted]");
+  }
+  return out.replace(/\s+/g, " ").trim();
+}
+
+/** What Instagram is showing after a failed login: path, visible text and a screenshot on disk. */
+async function describeLoginFailure(page: Page): Promise<string> {
+  const shot = path.join(config.dataDir, "login-failure.png");
+  try {
+    // Blank the form first so neither the username nor the password length ends up in the image.
+    await page.$$eval("input", (inputs) => inputs.forEach((input) => (input.value = "")));
+    const text = await page.locator("body").innerText({ timeout: 5000 });
+    const saved = await page.screenshot({ path: shot, timeout: 10_000 }).then(
+      () => `, screenshot in ${shot}`,
+      () => "",
+    );
+    const shown = redact(text, [config.igUsername, config.igPassword]).slice(0, 600);
+    return ` Instagram shows (${new URL(page.url()).pathname}${saved}): ${shown}`;
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Owns the single stealth Chromium instance. Every Instagram call goes through `run`, which
  * serializes them (one page, one session), paces them, bounds the queue and times them out.
@@ -329,14 +358,21 @@ class InstagramBrowser {
       }
       const url = page.url();
       if (/challenge|two_factor|checkpoint|suspended/.test(url)) {
-        throw new InstagramError(
-          `Instagram asked for a verification step (${new URL(url).pathname}). Log in once by hand ` +
-            "and pass the session cookie in IG_SESSION_ID instead.",
+        throw await this.loginError(
+          page,
+          "Instagram asked for a verification step. Log in once by hand and pass the session cookie " +
+            "in IG_SESSION_ID instead.",
         );
       }
       await sleep(1000);
     }
-    throw new InstagramError("Login did not complete within 30 s (wrong credentials or a blocked login).");
+    throw await this.loginError(page, "Login did not complete within 30 s (wrong credentials or a blocked login).");
+  }
+
+  private async loginError(page: Page, reason: string): Promise<InstagramError> {
+    const message = reason + (await describeLoginFailure(page));
+    console.error(`[browser] ${message}`);
+    return new InstagramError(message);
   }
 }
 
